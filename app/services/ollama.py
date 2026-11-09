@@ -186,6 +186,9 @@ async def chat_with_ollama(
         # 最终笔记和普通问答不传该参数，继续由模型自身配置决定输出长度。
         if max_tokens is not None:
             request_options["max_tokens"] = max_tokens
+        # DeepSeek V4 默认可能开启 thinking，笔记整理场景关闭以降低延迟。
+        if "deepseek" in model.lower():
+            request_options["extra_body"] = {"thinking": {"type": "disabled"}}
 
         async def consume_stream(active_client: AsyncOpenAI) -> str:
             response = await active_client.chat.completions.create(**request_options)

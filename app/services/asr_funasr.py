@@ -1,13 +1,28 @@
 import asyncio
+import base64
+import json
 import os
+import shutil
+import subprocess
+import tempfile
+import urllib.error
+import urllib.request
+import wave
+from pathlib import Path
 from time import perf_counter
 
-from funasr import AutoModel
 from loguru import logger
 
 
 DEFAULT_ASR_MODEL = "FunAudioLLM/Fun-ASR-Nano-2512"
 FUN_ASR_NANO_MODEL_MARKERS = ("fun-asr-nano", "fun-asr-mlt-nano")
+DEFAULT_ASR_API_BASE_URL = (
+    "https://cn-beijing.maas.qianwenaiapi.com/api/v1/services/aigc/multimodal-generation/generation"
+)
+DEFAULT_ASR_API_MODEL = "qwen-audio-3.1-asr-flash"
+DEFAULT_ASR_API_LANGUAGE = "Chinese"
+ASR_CHUNK_SECONDS = 270
+_ASR_KEY_PLACEHOLDERS = {"", "local", "sk-your-key-here", "sk-your-deepseek-key"}
 
 
 def _get_speaker_diarization_enabled() -> bool:
@@ -27,16 +42,48 @@ class NoSpeechDetectedError(RuntimeError):
     """音频可以正常解码，但 ASR 没有识别到有效文本。"""
 
 
+def _asr_api_key() -> str:
+    for name in ("ASR_API_KEY", "DASHSCOPE_API_KEY"):
+        value = os.getenv(name, "").strip()
+        if value.lower() not in _ASR_KEY_PLACEHOLDERS:
+            return value
+    return ""
+
+
+def _asr_language_hints(language: str) -> list[str]:
+    mapped = {
+        "chinese": "zh",
+        "zh": "zh",
+        "zh-cn": "zh",
+        "english": "en",
+        "en": "en",
+    }.get(language.strip().lower())
+    return [mapped] if mapped else []
+
+
+def _asr_api_enabled() -> bool:
+    # 默认走千问线上 ASR；设 ASR_BACKEND=funasr 可回退本地 FunASR。
+    backend = os.getenv("ASR_BACKEND", "api").strip().lower()
+    if backend in {"funasr", "local"}:
+        return False
+    return bool(os.getenv("ASR_API_BASE_URL", DEFAULT_ASR_API_BASE_URL).strip())
+
+
 class FunASR:
     def __init__(self):
         self.__model = None
         self.__hotwords = ""
         self.__uses_fun_asr_nano = False
         self.__transcribe_lock = asyncio.Lock()
+        self.__api_mode = _asr_api_enabled()
 
     def __init_model(self):
+        if self.__api_mode:
+            return
         if self.__model:
             return
+
+        from funasr import AutoModel
 
         model_name = os.getenv("ASR_MODEL", DEFAULT_ASR_MODEL).strip()
         if not model_name:
@@ -84,6 +131,179 @@ class FunASR:
         self.__model = AutoModel(**model_options)
         logger.info("funasr :: init model complete, model: {}", model_name)
 
+    def __prepare_wav(self, audio_file: str) -> tuple[str, bool]:
+        """Return (wav_path, is_temp). Convert non-wav media via ffmpeg when needed."""
+        path = Path(audio_file)
+        suffix = path.suffix.lower()
+        if suffix == ".wav":
+            return str(path), False
+        ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+        if not Path(ffmpeg).is_file():
+            # 接口也可能直接接受原文件；保留原路径交给远端。
+            return str(path), False
+        tmp = tempfile.NamedTemporaryFile(prefix="audionotes_asr_", suffix=".wav", delete=False)
+        tmp_path = tmp.name
+        tmp.close()
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "wav",
+            tmp_path,
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
+        if proc.returncode != 0 or not Path(tmp_path).is_file() or Path(tmp_path).stat().st_size <= 0:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise RuntimeError("ffmpeg 提取音频失败，无法调用 ASR 接口")
+        return tmp_path, True
+
+    def __transcribe_wav_chunk(self, wav_path: str, url: str, model: str, api_key: str, language: str) -> str:
+        data_uri = "data:audio/wav;base64," + base64.b64encode(Path(wav_path).read_bytes()).decode("ascii")
+        parameters = {"format": "wav", "sample_rate": "16000"}
+        hints = _asr_language_hints(language)
+        if hints:
+            parameters["language_hints"] = hints
+        payload = {
+            "model": model,
+            "input": {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_audio", "input_audio": {"data": data_uri}},
+                        ],
+                    }
+                ]
+            },
+            "parameters": parameters,
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "X-DashScope-SSE": "disable",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=600) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="replace")[-300:]
+            except Exception:  # noqa: BLE001
+                pass
+            raise RuntimeError(f"ASR 接口错误 HTTP {exc.code}: {detail or exc.reason}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"无法连接 ASR 接口 {url}: {exc}") from exc
+        if not isinstance(body, dict):
+            raise RuntimeError("ASR 返回了无法解析的内容")
+        if body.get("code"):
+            message = str(body.get("message") or body.get("code"))
+            raise RuntimeError(f"ASR 接口错误: {message[:300]}")
+        output = body.get("output")
+        if not isinstance(output, dict):
+            return ""
+        text = str(output.get("text") or "").strip()
+        if text:
+            return text
+        sentence = output.get("sentence")
+        if isinstance(sentence, dict):
+            return str(sentence.get("text") or "").strip()
+        return ""
+
+    def __split_wav_chunks(self, wav_path: str) -> tuple[list[str], list[str]]:
+        """Return (chunk_paths, temp_paths_to_delete)."""
+        with wave.open(wav_path, "rb") as handle:
+            rate = handle.getframerate() or 16000
+            duration = handle.getnframes() / rate
+        if duration <= ASR_CHUNK_SECONDS:
+            return [wav_path], []
+        out_dir = tempfile.mkdtemp(prefix="audionotes_asr_chunks_")
+        pattern = str(Path(out_dir) / "chunk_%03d.wav")
+        ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-i",
+            wav_path,
+            "-f",
+            "segment",
+            "-segment_time",
+            str(ASR_CHUNK_SECONDS),
+            "-c",
+            "copy",
+            pattern,
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
+        chunks = [
+            str(path)
+            for path in sorted(Path(out_dir).glob("chunk_*.wav"))
+            if path.stat().st_size > 44
+        ]
+        if proc.returncode != 0 or not chunks:
+            shutil.rmtree(out_dir, ignore_errors=True)
+            raise RuntimeError("切分音频失败，无法调用 ASR 接口")
+        return chunks, [out_dir]
+
+    def __transcribe_via_api(self, audio_file: str, output_type: str = "txt") -> str:
+        if output_type == "srt":
+            raise RuntimeError("当前 ASR API 模式不支持 SRT 输出")
+        url = os.getenv("ASR_API_BASE_URL", DEFAULT_ASR_API_BASE_URL).rstrip("/")
+        model = os.getenv("ASR_API_MODEL", DEFAULT_ASR_API_MODEL).strip() or DEFAULT_ASR_API_MODEL
+        api_key = _asr_api_key()
+        if not api_key:
+            raise RuntimeError(
+                "未配置千问 ASR API Key。把 Key 写到 scripts/audionotes.env 的 ASR_API_KEY 后重试。"
+            )
+        language = (
+            os.getenv("ASR_API_LANGUAGE", DEFAULT_ASR_API_LANGUAGE).strip()
+            or DEFAULT_ASR_API_LANGUAGE
+        )
+        upload_path, is_temp = self.__prepare_wav(audio_file)
+        started_at = perf_counter()
+        logger.info("asr_api :: start transcribe, model: {}, url: {}", model, url)
+        chunk_dir = ""
+        try:
+            chunks, extra_temps = self.__split_wav_chunks(upload_path)
+            if extra_temps:
+                chunk_dir = extra_temps[0]
+            parts = []
+            for chunk in chunks:
+                text = self.__transcribe_wav_chunk(chunk, url, model, api_key, language)
+                if text:
+                    parts.append(text)
+            transcript = "\n".join(parts).strip()
+            if not transcript:
+                raise NoSpeechDetectedError("音频中未检测到有效语音")
+            logger.info(
+                "asr_api :: complete transcribe, text_length: {}, elapsed_seconds: {:.2f}",
+                len(transcript),
+                perf_counter() - started_at,
+            )
+            return transcript
+        finally:
+            if chunk_dir:
+                shutil.rmtree(chunk_dir, ignore_errors=True)
+            if is_temp:
+                try:
+                    os.unlink(upload_path)
+                except OSError:
+                    pass
+
     def __convert_time_to_srt_format(self, time_in_milliseconds):
         hours = time_in_milliseconds // 3600000
         time_in_milliseconds %= 3600000
@@ -111,6 +331,10 @@ class FunASR:
         return f"{idx}\n{start_time} --> {end_time}\n{speaker_prefix}{msg}\n"
 
     def transcribe(self, audio_file: str, output_type: str = "txt"):
+        self.__api_mode = _asr_api_enabled()
+        if self.__api_mode:
+            return self.__transcribe_via_api(audio_file, output_type=output_type)
+
         self.__init_model()
         started_at = perf_counter()
         file_extension = os.path.splitext(audio_file)[1].lower() or "unknown"
